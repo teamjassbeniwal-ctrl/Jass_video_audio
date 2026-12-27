@@ -21,7 +21,6 @@ logging.basicConfig(
 )
 log = logging.getLogger("main")
 
-# 30 minutes — enough for big files to download from Telegram to local server
 LONG_TIMEOUT = ClientTimeout(
     total=None,
     connect=60,
