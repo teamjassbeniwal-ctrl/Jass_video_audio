@@ -73,6 +73,8 @@ class ProgressTracker:
         self._edit_interval = 2.5
         self._stopped = False
         self._task: Optional[asyncio.Task] = None
+        self.proc = None
+        self.cancel_event = None
 
     def set_phase(self, phase: str, subtitle: str = "", total_bytes: Optional[int] = None) -> None:
         self.phase = phase
