@@ -4,6 +4,7 @@ import os
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiohttp import web
@@ -42,11 +43,25 @@ async def health_server() -> None:
     await asyncio.Event().wait()
 
 
-async def run_polling() -> None:
-    bot = Bot(
+def build_bot() -> Bot:
+    """Use Local Bot API Server when TELEGRAM_API_ROOT is set, otherwise cloud."""
+    if settings.TELEGRAM_API_ROOT:
+        log.info("Using LOCAL Bot API: %s", settings.TELEGRAM_API_ROOT)
+        server = TelegramAPIServer.from_base(settings.TELEGRAM_API_ROOT)
+        return Bot(
+            token=settings.BOT_TOKEN,
+            default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+            server=server,
+        )
+    log.info("Using CLOUD Telegram Bot API (20 MB download limit)")
+    return Bot(
         token=settings.BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
+
+
+async def run_polling() -> None:
+    bot = build_bot()
     dp = Dispatcher(storage=MemoryStorage())
     dp.update.middleware(AuthMiddleware())
     dp.include_router(build_router())
