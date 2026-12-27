@@ -18,6 +18,11 @@ LOCAL_UPLOAD_LIMIT = 2000 * 1024 * 1024  # 2 GB ceiling
 
 
 class ProgressFSInputFile(FSInputFile):
+    """
+    Same as FSInputFile, but reports upload progress synchronously on each read().
+    NOTE: read() MUST stay synchronous — aiohttp calls it directly while building multipart form.
+    """
+
     def __init__(self, path: Path, tracker: ProgressTracker, filename: Optional[str] = None):
         super().__init__(
             path=path,
@@ -30,13 +35,19 @@ class ProgressFSInputFile(FSInputFile):
         self.tracker.current_bytes = 0
         self.tracker.percent = 0.0
 
-    async def read(self, chunk_size: int) -> bytes:
-        chunk = await super().read(chunk_size)
+    def read(self, chunk_size: int = -1) -> bytes:  # <-- synchronous!
+        chunk = super().read(chunk_size)
         if chunk:
             self.tracker.update_bytes(self.tracker.current_bytes + len(chunk))
             if self.tracker.total_bytes and self.tracker.current_bytes >= self.tracker.total_bytes:
                 self.tracker.mark_upload_finalizing()
         return chunk
+
+
+def _safe_err(e: Exception) -> str:
+    """Escape < and > so Telegram HTML parser does not reject the message."""
+    text = f"{e.__class__.__name__}: {str(e)[:200]}"
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 async def upload_result(
@@ -97,7 +108,6 @@ async def upload_result(
         if tracker:
             tracker.percent = 100.0
             tracker.finalizing = False
-            tracker.speed_bps = size / max(0.1, tracker._phase_start_ts and 1)
             await tracker.stop()
             try:
                 await tracker.message.delete()
@@ -106,5 +116,7 @@ async def upload_result(
         return True
     except Exception as e:
         log.exception("upload failed")
-        await message.answer(f"❌ Upload failed: {e.__class__.__name__}: {str(e)[:200]}")
+        await message.answer(f"❌ Upload failed: {_safe_err(e)}")
+        if tracker:
+            await tracker.stop()
         return False
