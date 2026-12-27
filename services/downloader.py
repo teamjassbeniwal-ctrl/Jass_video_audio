@@ -1,45 +1,136 @@
+import asyncio
 import logging
+import shutil
 from pathlib import Path
+from typing import Optional
 
+import aiohttp
 from aiogram import Bot
 from aiogram.types import Message
 
 from config import settings
+from services.job_manager import JobCancelled
+from utils.progress import ProgressTracker
 
 log = logging.getLogger(__name__)
 
 MAX_BYTES = settings.MAX_LOCAL_DOWNLOAD_MB * 1024 * 1024
+CHUNK_SIZE = 1024 * 1024  # 1 MB
 
 
-async def download_tg_file(bot: Bot, message: Message, dest_dir: Path, name_hint: str = "") -> Path:
-    obj = message.document or message.video or message.audio
-    if obj is None:
-        raise ValueError("Message has no downloadable file")
+async def _get_file_cancellable(bot: Bot, file_id: str, cancel_event: asyncio.Event):
+    task = asyncio.create_task(bot.get_file(file_id))
+    cancel_task = asyncio.create_task(cancel_event.wait())
+    done, pending = await asyncio.wait(
+        {task, cancel_task}, return_when=asyncio.FIRST_COMPLETED
+    )
+    if cancel_task in done and cancel_event.is_set():
+        task.cancel()
+        try:
+            await task
+        except Exception:
+            pass
+        raise JobCancelled("Cancelled while fetching file from Telegram")
+    cancel_task.cancel()
+    return await task
 
-    log.info("Bot API base: %s", bot.session.api.base)
-    log.info("is_local flag: %s", bot.session.api.is_local)
 
-    if getattr(obj, "file_size", 0) and obj.file_size > MAX_BYTES:
+async def download_by_file_id(
+    bot: Bot,
+    file_id: str,
+    dest_dir: Path,
+    file_name: str,
+    tracker: Optional[ProgressTracker] = None,
+    cancel_event: Optional[asyncio.Event] = None,
+    expected_size: int = 0,
+) -> Path:
+    if expected_size and expected_size > MAX_BYTES:
         raise ValueError(
-            f"File too large: {obj.file_size / (1024*1024):.1f} MB "
+            f"File too large: {expected_size / (1024*1024):.1f} MB "
             f"(limit {settings.MAX_LOCAL_DOWNLOAD_MB} MB)"
         )
 
-    file = await bot.get_file(obj.file_id)
-    log.info("getFile returned file_path: %s", file.file_path)
-    log.info("file_size: %s", file.file_size)
+    if cancel_event is None:
+        cancel_event = asyncio.Event()
 
-    file_name = getattr(obj, "file_name", None) or name_hint or f"{obj.file_id}"
-    dest = dest_dir / Path(file_name).name
+    safe_name = Path(file_name).name or f"{file_id[:10]}.bin"
+    dest = dest_dir / safe_name
 
-    # If the local server returned an absolute path, copy it directly
-    if file.file_path and file.file_path.startswith("/"):
-        log.info("Using absolute local path: %s", file.file_path)
-        import shutil
-        shutil.copy2(file.file_path, dest)
-    else:
-        log.info("Downloading over HTTP from local server")
-        await bot.download(file.file_id, destination=dest)
+    if tracker:
+        tracker.set_phase("Downloading", total_bytes=expected_size)
 
+    file = await _get_file_cancellable(bot, file_id, cancel_event)
+    total_size = file.file_size or expected_size or 0
+    file_path = file.file_path or ""
+
+    if tracker:
+        tracker.set_phase("Downloading", total_bytes=total_size)
+
+    # Case 1: Local Bot API Server (--local) returns absolute disk path
+    local_path = Path(file_path) if file_path.startswith("/") else None
+    if local_path and local_path.exists():
+        log.info("Local Bot API absolute path: %s", local_path)
+        size = local_path.stat().st_size
+        if tracker:
+            tracker.set_phase("Downloading", total_bytes=size)
+        copied = 0
+        with open(local_path, "rb") as src_f, open(dest, "wb") as dst_f:
+            while True:
+                if cancel_event.is_set():
+                    raise JobCancelled("Cancelled during local copy")
+                chunk = src_f.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                dst_f.write(chunk)
+                copied += len(chunk)
+                if tracker:
+                    tracker.update_bytes(copied)
+        if tracker:
+            tracker.percent = 100.0
+            await tracker.force_edit()
+        return dest
+
+    # Case 2: HTTP download (cloud API or non-local path) with real progress
+    url = bot.session.api.file_url(bot.token, file_path)
+    downloaded = 0
+    timeout = aiohttp.ClientTimeout(total=None, connect=60, sock_read=1800)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(url) as resp:
+            resp.raise_for_status()
+            if total_size == 0:
+                total_size = int(resp.headers.get("Content-Length", 0) or 0)
+                if tracker:
+                    tracker.total_bytes = total_size
+            with open(dest, "wb") as f:
+                async for chunk in resp.content.iter_chunked(CHUNK_SIZE):
+                    if cancel_event.is_set():
+                        raise JobCancelled("Cancelled during HTTP download")
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if tracker:
+                        tracker.update_bytes(downloaded)
+
+    if tracker:
+        tracker.percent = 100.0
+        await tracker.force_edit()
     log.info("Downloaded %s (%s bytes)", dest.name, dest.stat().st_size)
     return dest
+
+
+async def download_tg_file(
+    bot: Bot,
+    message: Message,
+    dest_dir: Path,
+    name_hint: str = "",
+) -> Path:
+    obj = message.document or message.video or message.audio
+    if obj is None:
+        raise ValueError("Message has no downloadable file")
+    file_name = getattr(obj, "file_name", None) or name_hint or f"{obj.file_id}"
+    return await download_by_file_id(
+        bot=bot,
+        file_id=obj.file_id,
+        dest_dir=dest_dir,
+        file_name=file_name,
+        expected_size=getattr(obj, "file_size", 0) or 0,
+    )
