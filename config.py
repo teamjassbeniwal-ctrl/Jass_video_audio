@@ -5,6 +5,9 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     BOT_TOKEN: str
+    TELEGRAM_API_ID: str = "25331263"
+    TELEGRAM_API_HASH: str = "cab85305bf85125a2ac053210bcd1030"
+    TELEGRAM_API_ROOT: str = "http://127.0.0.1:8081"   # e.g. http://127.0.0.1:8081
     MONGODB_URL: str
     MONGODB_DB: str = "media_converter"
     OWNER_ID: int
