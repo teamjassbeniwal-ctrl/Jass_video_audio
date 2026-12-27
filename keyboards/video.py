@@ -34,7 +34,7 @@ def format_menu(kind: str) -> InlineKeyboardMarkup:
     elif kind == "video":
         fmts = ["mp4", "mkv", "ts", "avi", "m4v"]
     elif kind == "archive":
-        fmts = ["zip", "7z", "rar"]
+        fmts = ["zip", "7z", "tar.gz"]
     else:
         fmts = ["mp4"]
     rows = [[InlineKeyboardButton(text=f.upper(), callback_data=f"fmt:{kind}:{f}")] for f in fmts]
