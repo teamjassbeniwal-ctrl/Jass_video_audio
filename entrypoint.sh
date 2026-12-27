@@ -8,7 +8,7 @@ DATA_DIR="/var/lib/telegram-bot-api"
 mkdir -p "${DATA_DIR}"
 
 echo "▶ Starting Local Bot API Server on 127.0.0.1:8081…"
-telegram-bot-api \
+/usr/local/bin/telegram-bot-api \
     --api-id="${API_ID}" \
     --api-hash="${API_HASH}" \
     --local \
