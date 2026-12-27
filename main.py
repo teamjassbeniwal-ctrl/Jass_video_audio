@@ -44,16 +44,19 @@ async def health_server() -> None:
 
 
 def build_bot() -> Bot:
-    """Use Local Bot API Server when TELEGRAM_API_ROOT is set, otherwise cloud."""
     if settings.TELEGRAM_API_ROOT:
-        log.info("Using LOCAL Bot API: %s", settings.TELEGRAM_API_ROOT)
-        server = TelegramAPIServer.from_base(settings.TELEGRAM_API_ROOT)
+        log.info("Using LOCAL Bot API (is_local=True): %s", settings.TELEGRAM_API_ROOT)
+        server = TelegramAPIServer.from_base(
+            settings.TELEGRAM_API_ROOT,
+            is_local=True,
+        )
         return Bot(
             token=settings.BOT_TOKEN,
             default=DefaultBotProperties(parse_mode=ParseMode.HTML),
             server=server,
         )
-    log.info("Using CLOUD Telegram Bot API (20 MB download limit)")
+
+    log.info("Using CLOUD Telegram Bot API (20 MB limit)")
     return Bot(
         token=settings.BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
