@@ -18,7 +18,6 @@ telegram-bot-api \
 
 API_PID=$!
 
-# Wait until the API server is accepting requests (max 30s)
 for i in $(seq 1 30); do
     if curl -s -o /dev/null "http://127.0.0.1:8081"; then
         echo "✅ Local Bot API Server is up."
@@ -27,7 +26,6 @@ for i in $(seq 1 30); do
     sleep 1
 done
 
-# Clean shutdown on Koyeb stop/restart
 trap "echo 'Stopping…'; kill ${API_PID} 2>/dev/null || true; exit 0" SIGTERM SIGINT
 
 echo "▶ Starting bot…"
