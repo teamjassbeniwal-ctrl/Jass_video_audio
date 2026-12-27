@@ -2,7 +2,7 @@ from aiogram import Router
 from aiogram.filters import CommandStart
 from aiogram.types import Message
 
-from config import settings
+from keyboards.main import main_menu
 
 router = Router(name="start")
 
@@ -26,6 +26,9 @@ Send me any file, video, audio or supported link to see available tools.
 
 
 @router.message(CommandStart())
-async def cmd_start(message: Message) -> None:
-    if message.from_user:
-        await message.answer(WELCOME.format(first_name=message.from_user.first_name or "there"))
+async def cmd_start(message: Message, is_admin: bool = False) -> None:
+    name = message.from_user.first_name if message.from_user else "there"
+    await message.answer(
+        WELCOME.format(first_name=name),
+        reply_markup=main_menu(is_admin),
+    )
