@@ -4,6 +4,7 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     DEBIAN_FRONTEND=noninteractive
 
+# 1. Install runtime dependencies (FFmpeg, 7z, zip, curl) + build tools for Local Bot API
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \
         p7zip-full \
@@ -11,34 +12,52 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         unzip \
         curl \
         ca-certificates \
+        build-essential \
+        cmake \
+        gperf \
+        git \
+        zlib1g-dev \
+        libssl-dev \
+        libc++-dev \
+        libc++abi-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# ---- Install official Telegram Local Bot API Server binary ----
-# Built from https://github.com/tdlib/telegram-bot-api
-ARG TG_API_VERSION=1.0
-RUN set -eux; \
-    ARCH="$(dpkg --print-architecture)"; \
-    case "$ARCH" in \
-        amd64) TG_ARCH="x86_64" ;; \
-        arm64) TG_ARCH="aarch64" ;; \
-        *) echo "Unsupported arch: $ARCH"; exit 1 ;; \
-    esac; \
-    curl -fsSL "https://github.com/tdlib/telegram-bot-api/releases/download/v${TG_API_VERSION}/telegram-bot-api-linux-${TG_ARCH}" \
-        -o /usr/local/bin/telegram-bot-api; \
-    chmod +x /usr/local/bin/telegram-bot-api; \
-    telegram-bot-api --version || true
+# 2. Build & install official Telegram Local Bot API Server from source
+RUN git clone --depth 1 https://github.com/tdlib/telegram-bot-api.git /tmp/tgapi \
+    && mkdir -p /tmp/tgapi/build \
+    && cd /tmp/tgapi/build \
+    && cmake -DCMAKE_BUILD_TYPE=Release .. \
+    && cmake --build . --target install -j"$(nproc)" \
+    && rm -rf /tmp/tgapi
+
+# 3. Remove build-only packages to shrink final image size
+RUN apt-get purge -y --auto-remove \
+        build-essential \
+        cmake \
+        gperf \
+        git \
+        zlib1g-dev \
+        libssl-dev \
+        libc++-dev \
+        libc++abi-dev \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+
+# 4. Install Python dependencies
 COPY requirements.txt .
 RUN pip install -r requirements.txt
+
+# 5. Copy project files
 COPY . .
 
-# Local Bot API server writes here; must be persistent for Koyeb volume
+# 6. Create storage directory for Local Bot API
 RUN mkdir -p /var/lib/telegram-bot-api
 
-# Entrypoint: start API server in background, then bot in foreground
+# 7. Make entrypoint executable
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
 EXPOSE 8000
+
 CMD ["/entrypoint.sh"]
