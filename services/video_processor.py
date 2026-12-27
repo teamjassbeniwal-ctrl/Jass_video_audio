@@ -1,44 +1,136 @@
 import asyncio
 import logging
 import shutil
+import time
 from pathlib import Path
-from typing import Callable, Awaitable
+from typing import Optional
 
+from services.job_manager import JobCancelled
 from services.media_info import ffprobe, MediaInfo
-from utils.progress import Progress
+from utils.progress import ProgressTracker
 
 log = logging.getLogger(__name__)
 
-ProgressCb = Callable[[str], Awaitable[None]] | None
 
+async def _run(
+    cmd: list[str],
+    duration: float = 0.0,
+    tracker: Optional[ProgressTracker] = None,
+    cancel_event: Optional[asyncio.Event] = None,
+) -> None:
+    # Add -progress pipe:1 for real-time FFmpeg progress
+    if "-progress" not in cmd:
+        full_cmd = [cmd[0], "-progress", "pipe:1", "-nostats", *cmd[1:]]
+    else:
+        full_cmd = cmd
 
-async def _run(cmd: list[str], progress: ProgressCb = None) -> None:
-    log.info("ffmpeg: %s", " ".join(cmd))
+    log.info("ffmpeg: %s", " ".join(full_cmd))
+
     proc = await asyncio.create_subprocess_exec(
-        *cmd,
+        *full_cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    if progress:
-        await progress("starting…")
-    _, err = await proc.communicate()
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed: {err.decode(errors='ignore')[-400:]}")
+
+    if tracker and tracker.proc is None:
+        tracker.proc = proc
+    if cancel_event and tracker:
+        tracker.cancel_event = cancel_event
+
+    stderr_chunks: list[bytes] = []
+
+    async def read_stderr():
+        assert proc.stderr is not None
+        while True:
+            chunk = await proc.stderr.read(4096)
+            if not chunk:
+                break
+            stderr_chunks.append(chunk)
+
+    stderr_task = asyncio.create_task(read_stderr())
+    cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event else None
+
+    out_time_sec = 0.0
+    speed_factor: Optional[float] = None
+    start_wall = time.monotonic()
+
+    try:
+        assert proc.stdout is not None
+        while True:
+            if cancel_event and cancel_event.is_set():
+                raise JobCancelled("Cancelled during processing")
+
+            line = await proc.stdout.readline()
+            if not line:
+                break
+            text = line.decode(errors="ignore").strip()
+            if "=" not in text:
+                continue
+            k, v = text.split("=", 1)
+
+            if k in ("out_time_us", "out_time_ms"):
+                try:
+                    val = int(v)
+                    # out_time_us is microseconds; out_time_ms is also often microseconds/milliseconds
+                    out_time_sec = val / 1_000_000.0 if k == "out_time_us" else val / 1000.0
+                    if duration > 0 and out_time_sec > duration:
+                        out_time_sec = duration
+                except ValueError:
+                    pass
+            elif k == "out_time":
+                try:
+                    h, m, s = v.split(":")
+                    out_time_sec = int(h) * 3600 + int(m) * 60 + float(s)
+                except Exception:
+                    pass
+            elif k == "speed":
+                if v.endswith("x"):
+                    try:
+                        speed_factor = float(v[:-1])
+                    except ValueError:
+                        pass
+
+            if tracker and duration > 0:
+                if speed_factor is None:
+                    elapsed = max(0.1, time.monotonic() - start_wall)
+                    speed_factor = out_time_sec / elapsed if out_time_sec > 0 else None
+                tracker.update_processing(out_time_sec, duration, speed_factor)
+
+        rc = await proc.wait()
+        await stderr_task
+        if cancel_event and cancel_event.is_set():
+            raise JobCancelled("Cancelled during processing")
+        if rc != 0:
+            err_txt = b"".join(stderr_chunks).decode(errors="ignore")[-400:]
+            raise RuntimeError(f"ffmpeg failed: {err_txt}")
+        if tracker and duration > 0:
+            tracker.percent = 100.0
+    finally:
+        if cancel_task:
+            cancel_task.cancel()
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        if tracker:
+            tracker.proc = None
 
 
 # 1. Remove audio & subtitles
-async def remove_audio_subs(src: Path, out: Path, info: MediaInfo, progress=None) -> Path:
-    await _run([
-        "ffmpeg", "-y", "-i", str(src),
-        "-map", "0:v:0", "-c:v", "copy", "-an", "-sn",
-        str(out),
-    ], progress)
+async def remove_audio_subs(src: Path, out: Path, info: MediaInfo, progress=None,
+                            tracker=None, cancel_event=None) -> Path:
+    await _run(
+        ["ffmpeg", "-y", "-i", str(src), "-map", "0:v:0", "-c:v", "copy", "-an", "-sn", str(out)],
+        duration=info.duration, tracker=tracker, cancel_event=cancel_event,
+    )
     return out
 
 
-# 2. Extract audio (returns separate audio file)
+# 2. Extract audio
 async def extract_audio(src: Path, out: Path, info: MediaInfo, progress=None,
-                        codec: str = "mp3", bitrate: str = "192k") -> Path:
+                        tracker=None, cancel_event=None, codec: str = "mp3",
+                        bitrate: str = "192k") -> Path:
     codec_map = {
         "mp3": ["-c:a", "libmp3lame"],
         "aac": ["-c:a", "aac"],
@@ -54,185 +146,189 @@ async def extract_audio(src: Path, out: Path, info: MediaInfo, progress=None,
     if codec not in ("wav", "flac"):
         args += ["-b:a", bitrate]
     args.append(str(out))
-    await _run(args, progress)
+    await _run(args, duration=info.duration, tracker=tracker, cancel_event=cancel_event)
     return out
 
 
-# 3. Caption & buttons editor — metadata-only, handled at upload; return same file
-async def caption_editor(src: Path, out: Path, info: MediaInfo, progress=None) -> Path:
+# 3. Caption editor
+async def caption_editor(src: Path, out: Path, info: MediaInfo, progress=None, tracker=None, cancel_event=None) -> Path:
     shutil.copy2(src, out)
     return out
 
 
 # 4. Trimmer
 async def trimmer(src: Path, out: Path, info: MediaInfo, progress=None,
-                  start: float = 0, end: float | None = None) -> Path:
+                  tracker=None, cancel_event=None, start: float = 0, end: Optional[float] = None) -> Path:
     end = end or info.duration
-    await _run([
-        "ffmpeg", "-y", "-ss", f"{start:.3f}", "-to", f"{end:.3f}",
-        "-i", str(src), "-c", "copy", str(out),
-    ], progress)
+    dur = max(0.1, end - start)
+    await _run(
+        ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", str(src),
+         "-c", "copy", "-avoid_negative_ts", "make_zero", str(out)],
+        duration=dur, tracker=tracker, cancel_event=cancel_event,
+    )
     return out
 
 
-# 5. Merger (append — caller passes list via `parts` param)
-async def merger(parts: list[Path], out: Path, progress=None) -> Path:
+# 5. Merger
+async def merger(parts: list[Path], out: Path, progress=None, tracker=None, cancel_event=None) -> Path:
     list_file = out.parent / "concat.txt"
     list_file.write_text("\n".join(f"file '{p.resolve()}'" for p in parts))
-    await _run([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
-        "-i", str(list_file), "-c", "copy", str(out),
-    ], progress)
+    await _run(
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(list_file),
+         "-c", "copy", "-avoid_negative_ts", "make_zero", str(out)],
+        duration=0, tracker=tracker, cancel_event=cancel_event,
+    )
     return out
 
 
 # 6. Mute audio
-async def mute(src: Path, out: Path, info: MediaInfo, progress=None) -> Path:
-    await _run([
-        "ffmpeg", "-y", "-i", str(src), "-c:v", "copy", "-an", str(out),
-    ], progress)
+async def mute(src: Path, out: Path, info: MediaInfo, progress=None, tracker=None, cancel_event=None) -> Path:
+    await _run(
+        ["ffmpeg", "-y", "-i", str(src), "-c:v", "copy", "-an", str(out)],
+        duration=info.duration, tracker=tracker, cancel_event=cancel_event,
+    )
     return out
 
 
 # 7. Video + audio merger
-async def video_audio_merge(video: Path, audio: Path, out: Path, progress=None) -> Path:
-    await _run([
-        "ffmpeg", "-y", "-i", str(video), "-i", str(audio),
-        "-c:v", "copy", "-c:a", "aac", "-shortest", str(out),
-    ], progress)
+async def video_audio_merge(video: Path, audio: Path, out: Path, progress=None, tracker=None, cancel_event=None) -> Path:
+    await _run(
+        ["ffmpeg", "-y", "-i", str(video), "-i", str(audio),
+         "-c:v", "copy", "-c:a", "aac", "-shortest", str(out)],
+        duration=0, tracker=tracker, cancel_event=cancel_event,
+    )
     return out
 
 
 # 8. Video + subtitle merger
-async def video_subtitle_merge(video: Path, subtitle: Path, out: Path, progress=None) -> Path:
+async def video_subtitle_merge(video: Path, subtitle: Path, out: Path, progress=None, tracker=None, cancel_event=None) -> Path:
     ext = out.suffix.lower()
-    if ext == ".mp4":
-        codec = ["-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text"]
-    elif ext == ".mkv":
-        codec = ["-c:v", "copy", "-c:a", "copy", "-c:s", "srt"]
-    else:
-        codec = ["-c:v", "copy", "-c:a", "copy", "-c:s", "srt"]
-    await _run([
-        "ffmpeg", "-y", "-i", str(video), "-i", str(subtitle),
-        "-map", "0", "-map", "1", *codec, str(out),
-    ], progress)
+    codec = ["-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text"] if ext == ".mp4" else ["-c:v", "copy", "-c:a", "copy", "-c:s", "srt"]
+    await _run(
+        ["ffmpeg", "-y", "-i", str(video), "-i", str(subtitle), "-map", "0", "-map", "1", *codec, str(out)],
+        duration=0, tracker=tracker, cancel_event=cancel_event,
+    )
     return out
 
 
 # 9. Video to GIF
 async def to_gif(src: Path, out: Path, info: MediaInfo, progress=None,
-                 start: float = 0, duration: float = 10, fps: int = 12, width: int = 480) -> Path:
+                 tracker=None, cancel_event=None, start: float = 0, duration: float = 10,
+                 fps: int = 12, width: int = 480) -> Path:
     dur = min(duration, info.duration - start) if info.duration else duration
-    await _run([
-        "ffmpeg", "-y", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}",
-        "-i", str(src), "-vf", f"fps={fps},scale={width}:-1:flags=lanczos",
-        "-loop", "0", str(out),
-    ], progress)
+    await _run(
+        ["ffmpeg", "-y", "-ss", f"{start:.2f}", "-t", f"{dur:.2f}", "-i", str(src),
+         "-vf", f"fps={fps},scale={width}:-1:flags=lanczos", "-loop", "0", str(out)],
+        duration=dur, tracker=tracker, cancel_event=cancel_event,
+    )
     return out
 
 
-# 10. Splitter (split into N equal parts)
+# 10. Splitter
 async def splitter(src: Path, out_dir: Path, info: MediaInfo, progress=None,
-                   parts: int = 2) -> list[Path]:
+                   tracker=None, cancel_event=None, parts: int = 2) -> list[Path]:
     parts = max(2, parts)
     seg = info.duration / parts
     outputs = []
     for i in range(parts):
+        if cancel_event and cancel_event.is_set():
+            raise JobCancelled("Cancelled during split")
         start = i * seg
         out = out_dir / f"part_{i + 1}{src.suffix}"
-        await _run([
-            "ffmpeg", "-y", "-ss", f"{start:.3f}", "-t", f"{seg:.3f}",
-            "-i", str(src), "-c", "copy", str(out),
-        ], progress)
+        await _run(
+            ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-t", f"{seg:.3f}", "-i", str(src),
+             "-c", "copy", "-avoid_negative_ts", "make_zero", str(out)],
+            duration=seg, tracker=tracker, cancel_event=cancel_event,
+        )
         outputs.append(out)
     return outputs
 
 
-# 11. Screenshot generator (auto at 10%)
-async def screenshot(src: Path, out: Path, info: MediaInfo, progress=None) -> Path:
+# 11. Screenshot
+async def screenshot(src: Path, out: Path, info: MediaInfo, progress=None, tracker=None, cancel_event=None) -> Path:
     ts = max(0.5, info.duration * 0.1)
-    await _run([
-        "ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", str(src),
-        "-frames:v", "1", "-q:v", "2", str(out),
-    ], progress)
+    await _run(
+        ["ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", str(src), "-frames:v", "1", "-q:v", "2", str(out)],
+        duration=0, tracker=tracker, cancel_event=cancel_event,
+    )
     return out
 
 
-# 12. Manual screenshot at timestamp
+# 12. Manual screenshot
 async def manual_screenshot(src: Path, out: Path, info: MediaInfo, progress=None,
-                            ts: float = 0) -> Path:
+                            tracker=None, cancel_event=None, ts: float = 0) -> Path:
     ts = max(0.0, min(ts, max(0.0, info.duration - 0.1)))
-    await _run([
-        "ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", str(src),
-        "-frames:v", "1", "-q:v", "2", str(out),
-    ], progress)
+    await _run(
+        ["ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", str(src), "-frames:v", "1", "-q:v", "2", str(out)],
+        duration=0, tracker=tracker, cancel_event=cancel_event,
+    )
     return out
 
 
-# 13. Sample generator (first N seconds)
+# 13. Sample
 async def sample(src: Path, out: Path, info: MediaInfo, progress=None,
-                 duration: float = 15) -> Path:
+                 tracker=None, cancel_event=None, duration: float = 15) -> Path:
     dur = min(duration, info.duration) if info.duration else duration
-    await _run([
-        "ffmpeg", "-y", "-i", str(src), "-t", f"{dur:.2f}",
-        "-c", "copy", str(out),
-    ], progress)
+    await _run(
+        ["ffmpeg", "-y", "-i", str(src), "-t", f"{dur:.2f}", "-c", "copy", str(out)],
+        duration=dur, tracker=tracker, cancel_event=cancel_event,
+    )
     return out
 
 
-# 14. Video → audio (delegates to extract_audio)
-# 15. Optimizer — CRF 23, preset medium, scale to 720p max
+# 15. Optimizer (fast preset)
 async def optimizer(src: Path, out: Path, info: MediaInfo, progress=None,
-                    crf: int = 23, max_height: int = 720) -> Path:
+                    tracker=None, cancel_event=None, crf: int = 23, max_height: int = 720) -> Path:
     vf = f"scale=-2:'min(ih,{max_height})'" if max_height else None
-    args = ["ffmpeg", "-y", "-i", str(src),
-            "-c:v", "libx264", "-preset", "medium", "-crf", str(crf),
-            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"]
+    args = [
+        "ffmpeg", "-y", "-i", str(src),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
+        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+    ]
     if vf:
         args += ["-vf", vf]
     args.append(str(out))
-    await _run(args, progress)
+    await _run(args, duration=info.duration, tracker=tracker, cancel_event=cancel_event)
     return out
 
 
-# 16. Video converter
+# 16. Converter (fast preset)
 CONTAINER_CODECS = {
-    ".mp4":  ["-c:v", "libx264", "-c:a", "aac"],
-    ".mkv":  ["-c:v", "libx264", "-c:a", "aac"],
-    ".ts":   ["-c:v", "libx264", "-c:a", "aac"],
-    ".avi":  ["-c:v", "libx264", "-c:a", "libmp3lame"],
-    ".m4v":  ["-c:v", "libx264", "-c:a", "aac"],
+    ".mp4":  ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac"],
+    ".mkv":  ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac"],
+    ".ts":   ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac"],
+    ".avi":  ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "libmp3lame"],
+    ".m4v":  ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac"],
 }
 
 
-async def convert(src: Path, out: Path, info: MediaInfo, progress=None) -> Path:
+async def convert(src: Path, out: Path, info: MediaInfo, progress=None,
+                  tracker=None, cancel_event=None) -> Path:
     ext = out.suffix.lower()
-    codecs = CONTAINER_CODECS.get(ext, ["-c:v", "libx264", "-c:a", "aac"])
-    await _run([
-        "ffmpeg", "-y", "-i", str(src), *codecs,
-        "-movflags", "+faststart" if ext in (".mp4", ".m4v") else "-movflags", "0",
-        str(out),
-    ], progress)
+    codecs = CONTAINER_CODECS.get(ext, ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac"])
+    args = ["ffmpeg", "-y", "-i", str(src), *codecs]
+    if ext in (".mp4", ".m4v"):
+        args += ["-movflags", "+faststart"]
+    args.append(str(out))
+    await _run(args, duration=info.duration, tracker=tracker, cancel_event=cancel_event)
     return out
 
 
-# 17. Renamer — pure rename
-async def renamer(src: Path, out: Path, info: MediaInfo, progress=None) -> Path:
+# 17. Renamer
+async def renamer(src: Path, out: Path, info: MediaInfo, progress=None, tracker=None, cancel_event=None) -> Path:
     shutil.copy2(src, out)
     return out
 
 
-# 18. Media info — returns info dict (no file produced)
+# 18. Media info
 async def media_info(src: Path) -> MediaInfo:
     return await ffprobe(src)
 
 
 # 19. Archive creator
-async def archive(src_files: list[Path], out_zip: Path, progress=None) -> Path:
+async def archive(src_files: list[Path], out_zip: Path, progress=None, tracker=None, cancel_event=None) -> Path:
     import zipfile
     with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in src_files:
             zf.write(f, arcname=f.name)
-    if progress:
-        await progress("archive created")
     return out_zip
