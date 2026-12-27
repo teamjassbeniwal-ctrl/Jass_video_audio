@@ -8,7 +8,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiohttp import web
+from aiohttp import ClientTimeout, web
 
 from config import settings
 from database import mongodb
@@ -20,6 +20,14 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 log = logging.getLogger("main")
+
+# 30 minutes — enough for big files to download from Telegram to local server
+LONG_TIMEOUT = ClientTimeout(
+    total=None,
+    connect=60,
+    sock_connect=60,
+    sock_read=1800,
+)
 
 
 async def health_server() -> None:
@@ -50,9 +58,9 @@ def build_bot() -> Bot:
             settings.TELEGRAM_API_ROOT,
             is_local=True,
         )
-        session = AiohttpSession(api=server)
+        session = AiohttpSession(api=server, timeout=LONG_TIMEOUT)
         log.info(
-            "Using LOCAL Bot API: base=%s is_local=%s",
+            "Using LOCAL Bot API: base=%s is_local=%s timeout=1800s",
             session.api.base,
             session.api.is_local,
         )
