@@ -4,7 +4,7 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     DEBIAN_FRONTEND=noninteractive
 
-# 1. Install runtime dependencies (FFmpeg, 7z, zip, curl) + build tools for Local Bot API
+# 1. Install runtime dependencies + build tools for Local Bot API
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \
         p7zip-full \
@@ -23,14 +23,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # 2. Build & install official Telegram Local Bot API Server from source
-RUN git clone --depth 1 https://github.com/tdlib/telegram-bot-api.git /tmp/tgapi \
+#    NOTE: --recursive is REQUIRED to pull the `td` (TDLib) submodule.
+RUN git clone --recursive https://github.com/tdlib/telegram-bot-api.git /tmp/tgapi \
     && mkdir -p /tmp/tgapi/build \
     && cd /tmp/tgapi/build \
     && cmake -DCMAKE_BUILD_TYPE=Release .. \
     && cmake --build . --target install -j"$(nproc)" \
     && rm -rf /tmp/tgapi
 
-# 3. Remove build-only packages to shrink final image size
+# 3. Remove build-only packages to shrink final image
 RUN apt-get purge -y --auto-remove \
         build-essential \
         cmake \
