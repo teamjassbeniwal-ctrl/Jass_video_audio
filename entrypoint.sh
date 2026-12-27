@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -e
+
+API_ID="${TELEGRAM_API_ID:?TELEGRAM_API_ID is required}"
+API_HASH="${TELEGRAM_API_HASH:?TELEGRAM_API_HASH is required}"
+DATA_DIR="/var/lib/telegram-bot-api"
+
+echo "▶ Starting Local Bot API Server on 127.0.0.1:8081…"
+telegram-bot-api \
+    --api-id="${API_ID}" \
+    --api-hash="${API_HASH}" \
+    --local \
+    --http-port=8081 \
+    --dir="${DATA_DIR}" \
+    --log-file=/dev/stdout &
+
+API_PID=$!
+
+# Wait until the API server is accepting requests
+for i in $(seq 1 30); do
+    if curl -s -o /dev/null "http://127.0.0.1:8081"; then
+        echo "✅ Local Bot API Server is up."
+        break
+    fi
+    sleep 1
+done
+
+# Trap signals so Koyeb shutdown is clean
+trap "echo 'Stopping…'; kill $API_PID 2>/dev/null || true; exit 0" SIGTERM SIGINT
+
+echo "▶ Starting bot…"
+python main.py
