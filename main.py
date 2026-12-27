@@ -8,7 +8,7 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiohttp import ClientTimeout, web
+from aiohttp import web
 
 from config import settings
 from database import mongodb
@@ -20,13 +20,6 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 log = logging.getLogger("main")
-
-LONG_TIMEOUT = ClientTimeout(
-    total=None,
-    connect=60,
-    sock_connect=60,
-    sock_read=1800,
-)
 
 
 async def health_server() -> None:
@@ -57,7 +50,8 @@ def build_bot() -> Bot:
             settings.TELEGRAM_API_ROOT,
             is_local=True,
         )
-        session = AiohttpSession(api=server, timeout=LONG_TIMEOUT)
+        # timeout must be an int/float (seconds), NOT aiohttp.ClientTimeout
+        session = AiohttpSession(api=server, timeout=1800)
         log.info(
             "Using LOCAL Bot API: base=%s is_local=%s timeout=1800s",
             session.api.base,
@@ -85,7 +79,11 @@ async def run_polling() -> None:
     try:
         await bot.delete_webhook(drop_pending_updates=True)
         log.info("Starting polling…")
-        await dp.start_polling(bot)
+        await dp.start_polling(
+            bot,
+            polling_timeout=30,
+            request_timeout=60,
+        )
     finally:
         await bot.session.close()
 
