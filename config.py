@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     FREE_DAILY_UPLOAD_MB: int = 5120
     FREE_MAX_FILE_MB: int = 2048
     FREE_BULK_URL: int = 2
+    MAX_LOCAL_DOWNLOAD_MB: int = 1900   # safety cap under the 2 GB Local Bot API limit
 
     def admin_list(self) -> set[int]:
         ids = {self.OWNER_ID}
