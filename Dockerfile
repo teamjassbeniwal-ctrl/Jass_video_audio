@@ -1,10 +1,12 @@
+FROM aiogram/telegram-bot-api:latest AS tgapi
+
 FROM python:3.11-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     DEBIAN_FRONTEND=noninteractive
 
-# 1. Install runtime dependencies + build tools for Local Bot API
+# 1. Runtime dependencies (FFmpeg, archives, curl)
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \
         p7zip-full \
@@ -12,50 +14,25 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         unzip \
         curl \
         ca-certificates \
-        build-essential \
-        cmake \
-        gperf \
-        git \
-        zlib1g-dev \
-        libssl-dev \
-        libc++-dev \
-        libc++abi-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. Build & install official Telegram Local Bot API Server from source
-#    NOTE: --recursive is REQUIRED to pull the `td` (TDLib) submodule.
-RUN git clone --recursive https://github.com/tdlib/telegram-bot-api.git /tmp/tgapi \
-    && mkdir -p /tmp/tgapi/build \
-    && cd /tmp/tgapi/build \
-    && cmake -DCMAKE_BUILD_TYPE=Release .. \
-    && cmake --build . --target install -j"$(nproc)" \
-    && rm -rf /tmp/tgapi
-
-# 3. Remove build-only packages to shrink final image
-RUN apt-get purge -y --auto-remove \
-        build-essential \
-        cmake \
-        gperf \
-        git \
-        zlib1g-dev \
-        libssl-dev \
-        libc++-dev \
-        libc++abi-dev \
-    && rm -rf /var/lib/apt/lists/*
+# 2. Copy prebuilt Local Bot API Server binary (no compilation, no OOM)
+COPY --from=tgapi /usr/local/bin/telegram-bot-api /usr/local/bin/telegram-bot-api
+RUN chmod +x /usr/local/bin/telegram-bot-api
 
 WORKDIR /app
 
-# 4. Install Python dependencies
+# 3. Python dependencies
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-# 5. Copy project files
+# 4. Project files
 COPY . .
 
-# 6. Create storage directory for Local Bot API
+# 5. Storage directory for Local Bot API Server
 RUN mkdir -p /var/lib/telegram-bot-api
 
-# 7. Make entrypoint executable
+# 6. Entrypoint
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
