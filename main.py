@@ -4,6 +4,7 @@ import os
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -45,15 +46,20 @@ async def health_server() -> None:
 
 def build_bot() -> Bot:
     if settings.TELEGRAM_API_ROOT:
-        log.info("Using LOCAL Bot API (is_local=True): %s", settings.TELEGRAM_API_ROOT)
         server = TelegramAPIServer.from_base(
             settings.TELEGRAM_API_ROOT,
             is_local=True,
         )
+        session = AiohttpSession(api=server)
+        log.info(
+            "Using LOCAL Bot API: base=%s is_local=%s",
+            session.api.base,
+            session.api.is_local,
+        )
         return Bot(
             token=settings.BOT_TOKEN,
+            session=session,
             default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-            server=server,
         )
 
     log.info("Using CLOUD Telegram Bot API (20 MB limit)")
