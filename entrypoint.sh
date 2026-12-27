@@ -18,6 +18,7 @@ echo "▶ Starting Local Bot API Server on 127.0.0.1:8081…"
 
 API_PID=$!
 
+# Wait until the API server is accepting requests
 for i in $(seq 1 30); do
     if curl -s -o /dev/null "http://127.0.0.1:8081"; then
         echo "✅ Local Bot API Server is up."
