@@ -20,26 +20,29 @@ logging.basicConfig(
 log = logging.getLogger("main")
 
 
-async def health_server():
-    """Minimal HTTP server for Koyeb health checks."""
-    async def health(request):
-        return web.Response(text="ok")
+async def health_server() -> None:
+    async def health(_request):
+        try:
+            await mongodb.db().command("ping")
+            mongo = "ok"
+        except Exception as e:
+            mongo = f"err:{e.__class__.__name__}"
+        return web.json_response({"status": "ok", "mongo": mongo})
 
     app = web.Application()
+    app.router.add_get("/", health)
     app.router.add_get("/health", health)
-    app.router.add_get("/", health)  # fallback
 
-    port = int(os.getenv("PORT", 8000))
+    port = int(os.getenv("PORT", settings.PORT))
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
     log.info("Health server listening on 0.0.0.0:%s", port)
-    # Keep running forever
     await asyncio.Event().wait()
 
 
-async def run_polling():
+async def run_polling() -> None:
     bot = Bot(
         token=settings.BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
@@ -56,14 +59,10 @@ async def run_polling():
         await bot.session.close()
 
 
-async def main():
+async def main() -> None:
     await mongodb.connect()
     try:
-        # Start health server and polling concurrently
-        await asyncio.gather(
-            health_server(),
-            run_polling(),
-        )
+        await asyncio.gather(health_server(), run_polling())
     finally:
         await mongodb.close()
 
