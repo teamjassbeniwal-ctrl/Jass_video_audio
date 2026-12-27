@@ -14,18 +14,26 @@ echo "▶ Starting Local Bot API Server on 127.0.0.1:8081…"
     --local \
     --http-port=8081 \
     --dir="${DATA_DIR}" \
-    --log-file=/dev/stdout &
+    --log=/dev/stdout &
 
 API_PID=$!
 
-# Wait until the API server is accepting requests
+# Wait until the API server is actually accepting requests
+READY=0
 for i in $(seq 1 30); do
     if curl -s -o /dev/null "http://127.0.0.1:8081"; then
         echo "✅ Local Bot API Server is up."
+        READY=1
         break
     fi
     sleep 1
 done
+
+if [ "${READY}" -ne 1 ]; then
+    echo "❌ Local Bot API Server failed to start!"
+    kill ${API_PID} 2>/dev/null || true
+    exit 1
+fi
 
 trap "echo 'Stopping…'; kill ${API_PID} 2>/dev/null || true; exit 0" SIGTERM SIGINT
 
