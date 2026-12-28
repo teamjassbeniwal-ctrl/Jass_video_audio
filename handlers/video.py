@@ -10,7 +10,7 @@ from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
-from keyboards.video import video_tools_menu, format_menu
+from keyboards.video import video_tools_menu, format_menu, thumb_extractor_menu, caption_editor_menu, stream_buttons
 from services import video_processor as vp
 from services.downloader import download_tg_file, download_by_file_id
 from services.job_manager import JobCancelled, job_manager
@@ -340,14 +340,6 @@ async def cb_video_format(call: CallbackQuery, state: FSMContext, bot):
 # ---------------------------------------------------------------------------
 # Caption editor
 # ---------------------------------------------------------------------------
-
-@router.callback_query(F.data == "vid:caption")
-async def cb_caption(call: CallbackQuery, state: FSMContext):
-    await call.message.edit_text("💬 Send the caption text you want attached:")
-    await state.set_state("video_awaiting_caption")
-    await call.answer()
-
-
 @router.message(StateFilter("video_awaiting_caption"))
 async def on_caption_text(message: Message, state: FSMContext, bot):
     job_id = uuid.uuid4().hex[:10]
@@ -797,6 +789,504 @@ async def on_second_video(message: Message, state: FSMContext, bot):
             await _finish_error(tracker, Exception("Cancelled by user"))
     except Exception as e:
         log.exception("video merge failed")
+        if tracker:
+            await _finish_error(tracker, e)
+        else:
+            await message.answer(f"❌ Failed: {str(e)[:200]}")
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        job_manager.remove(job_id)
+        await state.clear()
+
+# ---------------------------------------------------------------------------
+# Back to tools
+# ---------------------------------------------------------------------------
+
+@router.callback_query(F.data == "vid:back_tools")
+async def cb_back_tools(call: CallbackQuery, state: FSMContext):
+    await call.message.edit_text(
+        "🎬 <b>Video received</b>\nChoose a tool:",
+        reply_markup=video_tools_menu(),
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data == "vid:cancel")
+async def cb_vid_cancel(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.message.edit_text("❌ Cancelled.", reply_markup=video_tools_menu())
+    await call.answer()
+
+
+# ---------------------------------------------------------------------------
+# Thumb/Cover Extractor
+# ---------------------------------------------------------------------------
+
+@router.callback_query(F.data == "vid:thumb_ext")
+async def cb_thumb_ext(call: CallbackQuery):
+    await call.message.edit_text(
+        "✨ <b>Extract Video Cover or Thumbnail</b>\n\n"
+        "👉 Select your preferred option below:",
+        reply_markup=thumb_extractor_menu(),
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data == "vid:cover_pick")
+async def cb_cover_pick(call: CallbackQuery, state: FSMContext):
+    await call.message.edit_text("🖼 Send the timestamp in seconds for the cover frame (e.g. <code>12.5</code>):")
+    await state.set_state("video_awaiting_cover_ts")
+    await call.answer()
+
+
+@router.message(StateFilter("video_awaiting_cover_ts"))
+async def on_cover_ts(message: Message, state: FSMContext, bot):
+    try:
+        ts = float((message.text or "").strip())
+    except ValueError:
+        await message.answer("❌ Send a number (seconds).")
+        return
+    job_id = uuid.uuid4().hex[:10]
+    job = job_manager.create(job_id, message.from_user.id)
+    tmp = None
+    tracker = None
+    try:
+        data = await state.get_data()
+        tracker = await _make_tracker(
+            message, job_id,
+            data.get("src_file_name", "video.mp4"),
+            data.get("src_file_size", 0),
+        )
+        job.tracker = tracker
+        tmp, src, info = await _prepare_from_state(state, bot, tracker, job)
+        out = tmp / f"{src.stem}_cover_{int(ts)}s.jpg"
+        tracker.set_phase("Processing", subtitle="Extracting cover")
+        await tracker.force_edit()
+        await vp.pick_video_cover(src, out, info, tracker=tracker,
+                                  cancel_event=job.cancel_event, ts=ts)
+        await upload_result(message, message.from_user.id, out, tracker=tracker)
+    except JobCancelled:
+        if tracker:
+            await _finish_error(tracker, Exception("Cancelled by user"))
+    except Exception as e:
+        if tracker:
+            await _finish_error(tracker, e)
+        else:
+            await message.answer(f"❌ Failed: {str(e)[:200]}")
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        job_manager.remove(job_id)
+        await state.clear()
+
+
+@router.callback_query(F.data == "vid:thumb_orig")
+async def cb_thumb_orig(call: CallbackQuery, state: FSMContext, bot):
+    await call.answer()
+    job_id = uuid.uuid4().hex[:10]
+    job = job_manager.create(job_id, call.from_user.id)
+    tmp = None
+    tracker = None
+    try:
+        data = await state.get_data()
+        tracker = await _make_tracker(
+            call.message, job_id,
+            data.get("src_file_name", "video.mp4"),
+            data.get("src_file_size", 0),
+        )
+        job.tracker = tracker
+        tmp, src, info = await _prepare_from_state(state, bot, tracker, job)
+        out = tmp / f"{src.stem}_thumb.jpg"
+        tracker.set_phase("Processing", subtitle="Extracting thumbnail")
+        await tracker.force_edit()
+        await vp.extract_embedded_thumbnail(src, out, info, tracker=tracker,
+                                            cancel_event=job.cancel_event)
+        await upload_result(call.message, call.from_user.id, out, tracker=tracker)
+    except JobCancelled:
+        if tracker:
+            await _finish_error(tracker, Exception("Cancelled by user"))
+    except Exception as e:
+        if tracker:
+            await _finish_error(tracker, e)
+        else:
+            await call.message.answer(f"❌ Failed: {str(e)[:200]}")
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        job_manager.remove(job_id)
+        await state.clear()
+
+
+# ---------------------------------------------------------------------------
+# Caption And Buttons Editor
+# ---------------------------------------------------------------------------
+
+@router.callback_query(F.data == "vid:caption")
+async def cb_caption(call: CallbackQuery):
+    await call.message.edit_text(
+        "✏️ <b>Caption And Buttons Editor</b>\n\n"
+        "Choose an action below:",
+        reply_markup=caption_editor_menu(),
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data == "cap:fwd_remove")
+async def cb_cap_fwd_remove(call: CallbackQuery, state: FSMContext, bot):
+    await call.answer("Uploading file without forward tag...")
+    await _upload_plain(call, state, bot)
+
+
+@router.callback_query(F.data == "cap:remove")
+async def cb_cap_remove(call: CallbackQuery, state: FSMContext, bot):
+    await call.answer("Removing caption...")
+    await _upload_plain(call, state, bot, caption_override="")
+
+
+@router.callback_query(F.data == "cap:add")
+async def cb_cap_add(call: CallbackQuery, state: FSMContext):
+    await call.message.edit_text("💬 Send the caption text you want to attach:")
+    await state.set_state("video_awaiting_caption")
+    await call.answer()
+
+
+@router.callback_query(F.data == "cap:replace")
+async def cb_cap_replace(call: CallbackQuery, state: FSMContext):
+    await call.message.edit_text("💬 Send the NEW caption text:")
+    await state.set_state("video_awaiting_caption")
+    await call.answer()
+
+
+@router.callback_query(F.data == "cap:btn_remove")
+async def cb_cap_btn_remove(call: CallbackQuery, state: FSMContext, bot):
+    await call.answer("Removing buttons...")
+    await _upload_plain(call, state, bot)
+
+
+@router.callback_query(F.data == "cap:btn_add")
+async def cb_cap_btn_add(call: CallbackQuery, state: FSMContext):
+    await call.message.edit_text(
+        "🔗 Send the button as: <code>Button Text | https://t.me/channel</code>"
+    )
+    await state.set_state("video_awaiting_button")
+    await call.answer()
+
+
+@router.message(StateFilter("video_awaiting_button"))
+async def on_button_text(message: Message, state: FSMContext, bot):
+    raw = (message.text or "").strip()
+    if "|" not in raw:
+        await message.answer("❌ Format: <code>Button Text | https://link</code>")
+        return
+    btn_text, btn_url = [x.strip() for x in raw.split("|", 1)]
+    if not btn_url.startswith(("http://", "https://", "tg://")):
+        await message.answer("❌ URL must start with http:// or https://")
+        return
+    await state.update_data(custom_button=(btn_text, btn_url))
+    await message.answer("✅ Button saved. Now send the caption text (or /skip):")
+    await state.set_state("video_awaiting_caption")
+
+
+async def _upload_plain(call: CallbackQuery, state: FSMContext, bot, caption_override=None):
+    job_id = uuid.uuid4().hex[:10]
+    job = job_manager.create(job_id, call.from_user.id)
+    tmp = None
+    tracker = None
+    try:
+        data = await state.get_data()
+        tracker = await _make_tracker(
+            call.message, job_id,
+            data.get("src_file_name", "video.mp4"),
+            data.get("src_file_size", 0),
+        )
+        job.tracker = tracker
+        tmp, src, info = await _prepare_from_state(state, bot, tracker, job)
+        await upload_result(call.message, call.from_user.id, src,
+                            caption_override=caption_override, tracker=tracker)
+    except JobCancelled:
+        if tracker:
+            await _finish_error(tracker, Exception("Cancelled by user"))
+    except Exception as e:
+        if tracker:
+            await _finish_error(tracker, e)
+        else:
+            await call.message.answer(f"❌ Failed: {str(e)[:200]}")
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        job_manager.remove(job_id)
+        await state.clear()
+
+
+# ---------------------------------------------------------------------------
+# Stream Remover / Extractor / Mapper
+# ---------------------------------------------------------------------------
+
+@router.callback_query(F.data == "vid:stream_rm")
+async def cb_stream_rm(call: CallbackQuery, state: FSMContext, bot):
+    await call.answer()
+    tmp = None
+    try:
+        data = await state.get_data()
+        job_id = uuid.uuid4().hex[:10]
+        job = job_manager.create(job_id, call.from_user.id)
+        tracker = await _make_tracker(
+            call.message, job_id,
+            data.get("src_file_name", "video.mp4"),
+            data.get("src_file_size", 0),
+        )
+        job.tracker = tracker
+        tmp, src, info = await _prepare_from_state(state, bot, tracker, job)
+        await tracker.stop()
+        await tracker.message.delete()
+
+        streams = await vp.list_streams(src)
+        await state.update_data(tmp=str(tmp), streams=streams)
+
+        await call.message.answer(
+            "🎵 <b>Stream Remover</b>\n\n"
+            "Select streams to remove or choose an option below:",
+            reply_markup=stream_buttons(streams, "srm"),
+        )
+    except Exception as e:
+        log.exception("stream_rm failed")
+        await call.message.answer(f"❌ Failed: {str(e)[:200]}")
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        await state.clear()
+
+
+@router.callback_query(F.data.startswith("srm:"))
+async def cb_srm_action(call: CallbackQuery, state: FSMContext, bot):
+    action = call.data.split(":")[1]
+    data = await state.get_data()
+    streams = data.get("streams", [])
+    tmp = Path(data.get("tmp", "")) if data.get("tmp") else None
+    if not tmp or not tmp.exists():
+        await call.answer("Session expired. Send the video again.", show_alert=True)
+        return
+
+    if action == "audio":
+        remove_idxs = [s["index"] for s in streams if s["type"] == "audio"]
+    elif action == "subs":
+        remove_idxs = [s["index"] for s in streams if s["type"] == "subtitle"]
+    elif action == "all":
+        remove_idxs = [s["index"] for s in streams if s["type"] != "video"]
+    elif action == "custom":
+        await call.message.answer("Send indices to remove, e.g. <code>2,3,5</code>")
+        await state.set_state("video_awaiting_stream_indices")
+        await call.answer()
+        return
+    elif action == "upload":
+        await call.answer()
+        src_files = list(tmp.glob("*.*"))
+        src = next((f for f in src_files if f.suffix.lower() in
+                    (".mp4", ".mkv", ".mov", ".avi", ".m4v", ".ts", ".webm")), None)
+        if src:
+            await upload_result(call.message, call.from_user.id, src)
+        shutil.rmtree(tmp, ignore_errors=True)
+        await state.clear()
+        return
+    else:
+        try:
+            idx = int(action)
+            remove_idxs = [idx]
+        except ValueError:
+            await call.answer("Unknown action")
+            return
+
+    src = next((f for f in tmp.glob("*.*") if f.suffix.lower() in
+                (".mp4", ".mkv", ".mov", ".avi", ".m4v", ".ts", ".webm")), None)
+    if not src:
+        await call.answer("Source missing", show_alert=True)
+        return
+    out = tmp / f"{src.stem}_clean{src.suffix}"
+    info = await ffprobe(src)
+    await vp.remove_streams(src, out, info, remove_idxs)
+    await upload_result(call.message, call.from_user.id, out)
+    shutil.rmtree(tmp, ignore_errors=True)
+    await state.clear()
+    await call.answer()
+
+
+@router.message(StateFilter("video_awaiting_stream_indices"))
+async def on_stream_indices(message: Message, state: FSMContext, bot):
+    text = (message.text or "").replace(" ", "")
+    try:
+        idxs = [int(x) for x in text.split(",") if x]
+    except ValueError:
+        await message.answer("❌ Send comma-separated indices, e.g. <code>2,3,5</code>")
+        return
+    data = await state.get_data()
+    tmp = Path(data.get("tmp", ""))
+    src = next((f for f in tmp.glob("*.*") if f.suffix.lower() in
+                (".mp4", ".mkv", ".mov", ".avi", ".m4v", ".ts", ".webm")), None)
+    if not src:
+        await message.answer("❌ Source file missing.")
+        await state.clear()
+        return
+    out = tmp / f"{src.stem}_clean{src.suffix}"
+    info = await ffprobe(src)
+    await vp.remove_streams(src, out, info, idxs)
+    await upload_result(message, message.from_user.id, out)
+    shutil.rmtree(tmp, ignore_errors=True)
+    await state.clear()
+
+
+@router.callback_query(F.data == "vid:stream_ex")
+async def cb_stream_ex(call: CallbackQuery, state: FSMContext, bot):
+    await call.answer()
+    try:
+        data = await state.get_data()
+        job_id = uuid.uuid4().hex[:10]
+        job = job_manager.create(job_id, call.from_user.id)
+        tracker = await _make_tracker(
+            call.message, job_id,
+            data.get("src_file_name", "video.mp4"),
+            data.get("src_file_size", 0),
+        )
+        job.tracker = tracker
+        tmp, src, info = await _prepare_from_state(state, bot, tracker, job)
+        await tracker.stop()
+        await tracker.message.delete()
+
+        streams = await vp.list_streams(src)
+        await state.update_data(tmp=str(tmp), streams=streams)
+        await call.message.answer(
+            "🎵 <b>Stream Extractor</b>\n\nSelect a stream to extract:",
+            reply_markup=stream_buttons(streams, "sex"),
+        )
+    except Exception as e:
+        log.exception("stream_ex failed")
+        await call.message.answer(f"❌ Failed: {str(e)[:200]}")
+        await state.clear()
+
+
+@router.callback_query(F.data.startswith("sex:"))
+async def cb_sex_action(call: CallbackQuery, state: FSMContext, bot):
+    action = call.data.split(":")[1]
+    try:
+        idx = int(action)
+    except ValueError:
+        await call.answer("Select a specific stream index.")
+        return
+    data = await state.get_data()
+    tmp = Path(data.get("tmp", ""))
+    src = next((f for f in tmp.glob("*.*") if f.suffix.lower() in
+                (".mp4", ".mkv", ".mov", ".avi", ".m4v", ".ts", ".webm")), None)
+    if not src:
+        await call.answer("Source missing", show_alert=True)
+        return
+    streams = data.get("streams", [])
+    s = next((x for x in streams if x["index"] == idx), None)
+    if not s:
+        await call.answer("Stream not found", show_alert=True)
+        return
+    ext = ".mkv" if s["type"] == "video" else (".mp3" if s["type"] == "audio" else ".srt")
+    out = tmp / f"{src.stem}_stream_{idx}{ext}"
+    info = await ffprobe(src)
+    await vp.extract_stream(src, out, info, idx)
+    await upload_result(call.message, call.from_user.id, out)
+    shutil.rmtree(tmp, ignore_errors=True)
+    await state.clear()
+    await call.answer()
+
+
+@router.callback_query(F.data == "vid:stream_map")
+async def cb_stream_map(call: CallbackQuery, state: FSMContext, bot):
+    await call.message.edit_text("🎥 Send stream indices to keep, e.g. <code>0,1</code>")
+    await state.set_state("video_awaiting_stream_map")
+    await call.answer()
+
+
+@router.message(StateFilter("video_awaiting_stream_map"))
+async def on_stream_map(message: Message, state: FSMContext, bot):
+    text = (message.text or "").replace(" ", "")
+    try:
+        keep = [int(x) for x in text.split(",") if x]
+    except ValueError:
+        await message.answer("❌ Send comma-separated indices, e.g. <code>0,1</code>")
+        return
+    job_id = uuid.uuid4().hex[:10]
+    job = job_manager.create(job_id, message.from_user.id)
+    tmp = None
+    tracker = None
+    try:
+        data = await state.get_data()
+        tracker = await _make_tracker(
+            message, job_id,
+            data.get("src_file_name", "video.mp4"),
+            data.get("src_file_size", 0),
+        )
+        job.tracker = tracker
+        tmp, src, info = await _prepare_from_state(state, bot, tracker, job)
+        out = tmp / f"{src.stem}_mapped{src.suffix}"
+        await vp.stream_mapper(src, out, info, keep,
+                               tracker=tracker, cancel_event=job.cancel_event)
+        await upload_result(message, message.from_user.id, out, tracker=tracker)
+    except Exception as e:
+        if tracker:
+            await _finish_error(tracker, e)
+        else:
+            await message.answer(f"❌ Failed: {str(e)[:200]}")
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+        job_manager.remove(job_id)
+        await state.clear()
+
+
+@router.callback_query(F.data == "vid:metadata")
+async def cb_metadata(call: CallbackQuery, state: FSMContext):
+    await call.message.edit_text(
+        "🎥 <b>Metadata Editor</b>\n\n"
+        "Send new title (or /skip):"
+    )
+    await state.set_state("video_awaiting_meta_title")
+    await call.answer()
+
+
+@router.message(StateFilter("video_awaiting_meta_title"))
+async def on_meta_title(message: Message, state: FSMContext):
+    title = "" if (message.text or "").strip() == "/skip" else (message.text or "").strip()
+    await state.update_data(meta_title=title)
+    await message.answer("Now send artist/author (or /skip):")
+    await state.set_state("video_awaiting_meta_artist")
+
+
+@router.message(StateFilter("video_awaiting_meta_artist"))
+async def on_meta_artist(message: Message, state: FSMContext):
+    artist = "" if (message.text or "").strip() == "/skip" else (message.text or "").strip()
+    await state.update_data(meta_artist=artist)
+    await message.answer("Now send comment (or /skip):")
+    await state.set_state("video_awaiting_meta_comment")
+
+
+@router.message(StateFilter("video_awaiting_meta_comment"))
+async def on_meta_comment(message: Message, state: FSMContext, bot):
+    comment = "" if (message.text or "").strip() == "/skip" else (message.text or "").strip()
+    data = await state.get_data()
+    job_id = uuid.uuid4().hex[:10]
+    job = job_manager.create(job_id, message.from_user.id)
+    tmp = None
+    tracker = None
+    try:
+        tracker = await _make_tracker(
+            message, job_id,
+            data.get("src_file_name", "video.mp4"),
+            data.get("src_file_size", 0),
+        )
+        job.tracker = tracker
+        tmp, src, info = await _prepare_from_state(state, bot, tracker, job)
+        out = tmp / f"{src.stem}_meta{src.suffix}"
+        await vp.metadata_edit(src, out, info,
+                               title=data.get("meta_title", ""),
+                               artist=data.get("meta_artist", ""),
+                               comment=comment,
+                               tracker=tracker, cancel_event=job.cancel_event)
+        await upload_result(message, message.from_user.id, out, tracker=tracker)
+    except Exception as e:
         if tracker:
             await _finish_error(tracker, e)
         else:
