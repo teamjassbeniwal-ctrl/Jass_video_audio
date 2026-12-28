@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -6,7 +8,7 @@ from aiogram.types import FSInputFile, Message
 
 from database.settings import get_settings
 from services.media_info import human_size
-from utils.progress import ProgressTracker
+from utils.progress import ProgressTracker, make_bar
 
 log = logging.getLogger(__name__)
 
@@ -15,39 +17,37 @@ AUDIO_EXTS = {".mp3", ".wav", ".aac", ".flac", ".opus", ".ogg", ".m4a", ".ac3", 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
 LOCAL_UPLOAD_LIMIT = 2000 * 1024 * 1024  # 2 GB ceiling
-
-
-class ProgressFSInputFile(FSInputFile):
-    """
-    Same as FSInputFile, but reports upload progress synchronously on each read().
-    NOTE: read() MUST stay synchronous — aiohttp calls it directly while building multipart form.
-    """
-
-    def __init__(self, path: Path, tracker: ProgressTracker, filename: Optional[str] = None):
-        super().__init__(
-            path=path,
-            filename=filename or path.name,
-            chunk_size=1024 * 1024,
-        )
-        self.tracker = tracker
-        total = path.stat().st_size
-        self.tracker.set_phase("Uploading", total_bytes=total)
-        self.tracker.current_bytes = 0
-        self.tracker.percent = 0.0
-
-    def read(self, chunk_size: int = -1) -> bytes:  # <-- synchronous!
-        chunk = super().read(chunk_size)
-        if chunk:
-            self.tracker.update_bytes(self.tracker.current_bytes + len(chunk))
-            if self.tracker.total_bytes and self.tracker.current_bytes >= self.tracker.total_bytes:
-                self.tracker.mark_upload_finalizing()
-        return chunk
+UPLOAD_FAKE_DURATION_SEC = 25  # visual-only progress bar length
 
 
 def _safe_err(e: Exception) -> str:
-    """Escape < and > so Telegram HTML parser does not reject the message."""
     text = f"{e.__class__.__name__}: {str(e)[:200]}"
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+async def _animate_upload(tracker: Optional[ProgressTracker], total_bytes: int, stop: asyncio.Event) -> None:
+    """Ticks the bar up to 95% while upload is in flight. Stops when `stop` is set."""
+    if tracker is None:
+        return
+    tracker.set_phase("Uploading", total_bytes=total_bytes)
+    tracker.current_bytes = 0
+    tracker.percent = 0.0
+    start = time.monotonic()
+
+    while not stop.is_set():
+        elapsed = time.monotonic() - start
+        # Asymptotic progress: climbs toward 95% over UPLOAD_FAKE_DURATION_SEC
+        fake_pct = min(95.0, (elapsed / UPLOAD_FAKE_DURATION_SEC) * 95.0)
+        tracker.percent = fake_pct
+        tracker.current_bytes = int(total_bytes * (fake_pct / 100.0))
+        tracker.speed_bps = tracker.current_bytes / max(0.1, elapsed)
+        remaining = (100.0 - fake_pct) / 95.0 * UPLOAD_FAKE_DURATION_SEC
+        tracker.eta_seconds = max(0.0, remaining)
+        await tracker.force_edit()
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=2.5)
+        except asyncio.TimeoutError:
+            pass
 
 
 async def upload_result(
@@ -75,12 +75,14 @@ async def upload_result(
     ext = file_path.suffix.lower()
     size_txt = human_size(size)
 
+    input_file = FSInputFile(file_path, filename=file_path.name)
+
+    stop_event = asyncio.Event()
+    animator = None
     if tracker:
         tracker.set_phase("Uploading", total_bytes=size)
         await tracker.force_edit()
-        input_file = ProgressFSInputFile(file_path, tracker)
-    else:
-        input_file = FSInputFile(file_path, filename=file_path.name)
+        animator = asyncio.create_task(_animate_upload(tracker, size, stop_event))
 
     try:
         if ext in VIDEO_EXTS:
@@ -105,6 +107,14 @@ async def upload_result(
                 input_file, caption=caption or f"📁 {file_path.name} ({size_txt})"
             )
 
+        stop_event.set()
+        if animator:
+            animator.cancel()
+            try:
+                await animator
+            except asyncio.CancelledError:
+                pass
+
         if tracker:
             tracker.percent = 100.0
             tracker.finalizing = False
@@ -114,7 +124,15 @@ async def upload_result(
             except Exception:
                 pass
         return True
+
     except Exception as e:
+        stop_event.set()
+        if animator:
+            animator.cancel()
+            try:
+                await animator
+            except asyncio.CancelledError:
+                pass
         log.exception("upload failed")
         await message.answer(f"❌ Upload failed: {_safe_err(e)}")
         if tracker:
