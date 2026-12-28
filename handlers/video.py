@@ -775,8 +775,12 @@ async def on_second_video(message: Message, state: FSMContext, bot):
         )
         job.tracker = tracker
         tmp, src, info = await _prepare_from_state(state, bot, tracker, job)
+
         second_obj = message.video or message.document
         second_name = getattr(second_obj, "file_name", None) or "second.mp4"
+        tracker.set_phase("Downloading (video 2)", total_bytes=getattr(second_obj, "file_size", 0) or 0)
+        await tracker.force_edit()
+
         second = await download_by_file_id(
             bot, second_obj.file_id, tmp, second_name,
             tracker=tracker, cancel_event=job.cancel_event,
@@ -784,6 +788,8 @@ async def on_second_video(message: Message, state: FSMContext, bot):
         )
 
         out = tmp / f"{src.stem}_merged{src.suffix}"
+        tracker.set_phase("Processing", subtitle="Merging videos")
+        await tracker.force_edit()
         await vp.merger([src, second], out, tracker=tracker, cancel_event=job.cancel_event)
         await upload_result(message, message.from_user.id, out, tracker=tracker)
     except JobCancelled:
