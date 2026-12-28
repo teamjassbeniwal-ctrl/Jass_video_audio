@@ -1,6 +1,6 @@
 import asyncio
 import logging
-import shutil
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -10,12 +10,13 @@ from aiogram.types import Message
 
 from config import settings
 from services.job_manager import JobCancelled
-from utils.progress import ProgressTracker
+from utils.progress import ProgressTracker, make_bar, human_bytes
 
 log = logging.getLogger(__name__)
 
 MAX_BYTES = settings.MAX_LOCAL_DOWNLOAD_MB * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024  # 1 MB
+COPY_CHUNK = 4 * 1024 * 1024  # 4 MB for fast local copy
 
 
 async def _get_file_cancellable(bot: Bot, file_id: str, cancel_event: asyncio.Event):
@@ -58,39 +59,50 @@ async def download_by_file_id(
 
     if tracker:
         tracker.set_phase("Downloading", total_bytes=expected_size)
+        await tracker.force_edit()
 
+    # getFile — if local server is cold, this may take long (fetching from TG to disk)
     file = await _get_file_cancellable(bot, file_id, cancel_event)
     total_size = file.file_size or expected_size or 0
     file_path = file.file_path or ""
 
     if tracker:
         tracker.set_phase("Downloading", total_bytes=total_size)
+        await tracker.force_edit()
 
-    # Case 1: Local Bot API Server (--local) returns absolute disk path
+    # ---- Case 1: Local Bot API absolute disk path (--local) ----
     local_path = Path(file_path) if file_path.startswith("/") else None
     if local_path and local_path.exists():
         log.info("Local Bot API absolute path: %s", local_path)
         size = local_path.stat().st_size
         if tracker:
             tracker.set_phase("Downloading", total_bytes=size)
+            await tracker.force_edit()
+
         copied = 0
+        t0 = time.monotonic()
         with open(local_path, "rb") as src_f, open(dest, "wb") as dst_f:
             while True:
                 if cancel_event.is_set():
                     raise JobCancelled("Cancelled during local copy")
-                chunk = src_f.read(CHUNK_SIZE)
+                chunk = src_f.read(COPY_CHUNK)
                 if not chunk:
                     break
                 dst_f.write(chunk)
                 copied += len(chunk)
                 if tracker:
                     tracker.update_bytes(copied)
+                    # Force edit more frequently for small files, but keep 2.5s minimum
+                    await tracker.force_edit()
+
         if tracker:
             tracker.percent = 100.0
             await tracker.force_edit()
+        log.info("Local copy done: %s -> %s (%.2f MB in %.2fs)",
+                 local_path, dest, copied / (1024*1024), time.monotonic() - t0)
         return dest
 
-    # Case 2: HTTP download (cloud API or non-local path) with real progress
+    # ---- Case 2: HTTP download ----
     url = bot.session.api.file_url(bot.token, file_path)
     downloaded = 0
     timeout = aiohttp.ClientTimeout(total=None, connect=60, sock_read=1800)
@@ -109,11 +121,11 @@ async def download_by_file_id(
                     downloaded += len(chunk)
                     if tracker:
                         tracker.update_bytes(downloaded)
+                        await tracker.force_edit()
 
     if tracker:
         tracker.percent = 100.0
         await tracker.force_edit()
-    log.info("Downloaded %s (%s bytes)", dest.name, dest.stat().st_size)
     return dest
 
 
