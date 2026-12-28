@@ -14,6 +14,7 @@ from config import settings
 from database import mongodb
 from handlers import build_router
 from middlewares.auth import AuthMiddleware
+from middlewares.rate_limit import RateLimitMiddleware
 
 logging.basicConfig(
     level=logging.INFO,
@@ -75,6 +76,8 @@ async def run_polling() -> None:
     dp = Dispatcher(storage=MemoryStorage())
     dp.update.middleware(AuthMiddleware())
     dp.include_router(build_router())
+    dp.update.outer_middleware(RateLimitMiddleware())
+    dp.update.middleware(AuthMiddleware())
 
     try:
         await bot.delete_webhook(drop_pending_updates=True)
