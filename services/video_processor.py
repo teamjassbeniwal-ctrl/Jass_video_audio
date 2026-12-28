@@ -332,3 +332,125 @@ async def archive(src_files: list[Path], out_zip: Path, progress=None, tracker=N
         for f in src_files:
             zf.write(f, arcname=f.name)
     return out_zip
+
+# ---------- Thumbnail / Cover extraction ----------
+
+async def extract_embedded_thumbnail(src: Path, out: Path, info: MediaInfo, progress=None,
+                                     tracker=None, cancel_event=None) -> Path:
+    """Extract the video's own attached cover/thumbnail."""
+    await _run(
+        ["ffmpeg", "-y", "-i", str(src), "-map", "0:v:0", "-frames:v", "1",
+         "-q:v", "2", str(out)],
+        duration=0, tracker=tracker, cancel_event=cancel_event,
+    )
+    return out
+
+
+async def pick_video_cover(src: Path, out: Path, info: MediaInfo, progress=None,
+                           tracker=None, cancel_event=None, ts: float = 1.0) -> Path:
+    """Grab a frame from the video at a timestamp as a cover image."""
+    ts = max(0.0, min(ts, max(0.0, info.duration - 0.1)))
+    await _run(
+        ["ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", str(src), "-frames:v", "1",
+         "-q:v", "2", str(out)],
+        duration=0, tracker=tracker, cancel_event=cancel_event,
+    )
+    return out
+
+
+# ---------- Metadata editor ----------
+
+async def metadata_edit(src: Path, out: Path, info: MediaInfo, progress=None,
+                        tracker=None, cancel_event=None,
+                        title: str = "", artist: str = "", comment: str = "") -> Path:
+    args = ["ffmpeg", "-y", "-i", str(src), "-c", "copy"]
+    if title:
+        args += ["-metadata", f"title={title}"]
+    if artist:
+        args += ["-metadata", f"artist={artist}"]
+    if comment:
+        args += ["-metadata", f"comment={comment}"]
+    args += ["-movflags", "+faststart", str(out)]
+    await _run(args, duration=0, tracker=tracker, cancel_event=cancel_event)
+    return out
+
+
+# ---------- Stream mapper / remover / extractor ----------
+
+async def list_streams(src: Path) -> list[dict]:
+    cmd = ["ffprobe", "-v", "error", "-print_format", "json",
+           "-show_streams", str(src)]
+    import json
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    out, _ = await proc.communicate()
+    data = json.loads(out.decode())
+    result = []
+    for s in data.get("streams", []):
+        result.append({
+            "index": s.get("index", 0),
+            "type": s.get("codec_type", "unknown"),
+            "codec": s.get("codec_name", ""),
+            "lang": (s.get("tags") or {}).get("language", "None"),
+            "channels": s.get("channels"),
+            "width": s.get("width"),
+            "height": s.get("height"),
+        })
+    return result
+
+
+async def remove_streams(src: Path, out: Path, info: MediaInfo, remove_indices: list[int],
+                         progress=None, tracker=None, cancel_event=None) -> Path:
+    """Remove given stream indices; keep the rest."""
+    import json
+    # Probe all stream indices
+    cmd = ["ffprobe", "-v", "error", "-print_format", "json",
+           "-show_streams", str(src)]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    out_bytes, _ = await proc.communicate()
+    streams = json.loads(out_bytes.decode()).get("streams", [])
+    keep = [s["index"] for s in streams if s["index"] not in remove_indices]
+
+    args = ["ffmpeg", "-y", "-i", str(src)]
+    for idx in keep:
+        args += ["-map", f"0:{idx}"]
+    args += ["-c", "copy", str(out)]
+    await _run(args, duration=0, tracker=tracker, cancel_event=cancel_event)
+    return out
+
+
+async def extract_stream(src: Path, out: Path, info: MediaInfo, stream_index: int,
+                         progress=None, tracker=None, cancel_event=None) -> Path:
+    """Extract a single stream to its own file."""
+    ext = out.suffix.lower()
+    if ext in (".mp3", ".aac", ".m4a", ".ogg", ".opus", ".wav", ".flac"):
+        codec_map = {
+            ".mp3": ["-c:a", "libmp3lame", "-b:a", "192k"],
+            ".aac": ["-c:a", "aac", "-b:a", "192k"],
+            ".m4a": ["-c:a", "aac", "-b:a", "192k"],
+            ".ogg": ["-c:a", "libvorbis", "-b:a", "192k"],
+            ".opus": ["-c:a", "libopus", "-b:a", "128k"],
+            ".wav": ["-c:a", "pcm_s16le"],
+            ".flac": ["-c:a", "flac"],
+        }[ext]
+        args = ["ffmpeg", "-y", "-i", str(src), "-map", f"0:{stream_index}",
+                "-vn", *codec_map, str(out)]
+    else:
+        args = ["ffmpeg", "-y", "-i", str(src), "-map", f"0:{stream_index}",
+                "-c", "copy", str(out)]
+    await _run(args, duration=0, tracker=tracker, cancel_event=cancel_event)
+    return out
+
+
+async def stream_mapper(src: Path, out: Path, info: MediaInfo, mapping: list[int],
+                        progress=None, tracker=None, cancel_event=None) -> Path:
+    """Keep only the listed stream indices."""
+    args = ["ffmpeg", "-y", "-i", str(src)]
+    for idx in mapping:
+        args += ["-map", f"0:{idx}"]
+    args += ["-c", "copy", str(out)]
+    await _run(args, duration=0, tracker=tracker, cancel_event=cancel_event)
+    return out
