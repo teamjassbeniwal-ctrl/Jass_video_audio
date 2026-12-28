@@ -2,38 +2,52 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 
 def video_tools_menu() -> InlineKeyboardMarkup:
-    tools = [
-        ("1. Remove Audio & Subs", "vid:remove_audio_subs"),
-        ("2. Extract Audio & Subs", "vid:extract_audio"),
-        ("3. Caption & Buttons", "vid:caption"),
-        ("4. Video Trimmer", "vid:trim"),
-        ("5. Video Merger", "vid:merge"),
-        ("6. Mute Audio", "vid:mute"),
-        ("7. Video + Audio", "vid:v_audio"),
-        ("8. Video + Subtitle", "vid:v_sub"),
-        ("9. Video to GIF", "vid:gif"),
-        ("10. Video Splitter", "vid:split"),
-        ("11. Screenshot", "vid:screenshot"),
-        ("12. Manual Screenshot", "vid:manual_ss"),
-        ("13. Video Sample", "vid:sample"),
-        ("14. Video → Audio", "vid:to_audio"),
-        ("15. Video Optimizer", "vid:optimize"),
-        ("16. Video Converter", "vid:convert"),
-        ("17. Video Renamer", "vid:rename"),
-        ("18. Media Information", "vid:info"),
-        ("19. Archive Creator", "vid:archive"),
+    rows = [
+        [InlineKeyboardButton(text="🖼 Thumb/Cover Extractor", callback_data="vid:thumb_ext")],
+        [InlineKeyboardButton(text="✏️ Caption And Buttons Editor", callback_data="vid:caption")],
+        [InlineKeyboardButton(text="🎥 Metadata Editor", callback_data="vid:metadata"),
+         InlineKeyboardButton(text="🎥 Stream Mapper", callback_data="vid:stream_map")],
+        [InlineKeyboardButton(text="🎵 Stream Remover", callback_data="vid:stream_rm"),
+         InlineKeyboardButton(text="🎵 Stream Extractor", callback_data="vid:stream_ex")],
+        [InlineKeyboardButton(text="✂️ Video Trimmer", callback_data="vid:trim"),
+         InlineKeyboardButton(text="➕ Video Merger", callback_data="vid:merge")],
+        [InlineKeyboardButton(text="🔇 Remove Audio", callback_data="vid:remove_audio_subs"),
+         InlineKeyboardButton(text="Merge 🎥 And 🎵", callback_data="vid:v_audio")],
+        [InlineKeyboardButton(text="🎵 Audio Converter", callback_data="vid:extract_audio"),
+         InlineKeyboardButton(text="🎥 Videos Splitter", callback_data="vid:split")],
+        [InlineKeyboardButton(text="🖼 Screenshots", callback_data="vid:screenshot"),
+         InlineKeyboardButton(text="🖼 Manual Shots", callback_data="vid:manual_ss")],
+        [InlineKeyboardButton(text="🎥 Generate Sample", callback_data="vid:sample"),
+         InlineKeyboardButton(text="🎵 Video To Audio", callback_data="vid:to_audio")],
+        [InlineKeyboardButton(text="🎥 Video Optimizer", callback_data="vid:optimize"),
+         InlineKeyboardButton(text="🎥 Subtitle Merger", callback_data="vid:v_sub")],
+        [InlineKeyboardButton(text="🎥 Video Converter", callback_data="vid:convert"),
+         InlineKeyboardButton(text="✏️ Video Renamer", callback_data="vid:rename")],
+        [InlineKeyboardButton(text="Media Information", callback_data="vid:info"),
+         InlineKeyboardButton(text="📁 Create Archive", callback_data="vid:archive")],
+        [InlineKeyboardButton(text="Cancel ❌", callback_data="vid:cancel")],
     ]
-
-    rows: list[list[InlineKeyboardButton]] = []
-    for i in range(0, len(tools), 2):
-        pair = tools[i:i + 2]
-        rows.append([
-            InlineKeyboardButton(text=label, callback_data=cb)
-            for label, cb in pair
-        ])
-
-    rows.append([InlineKeyboardButton(text="⬅️ Main Menu", callback_data="menu:root")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def thumb_extractor_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Video Cover (Pick Thumbnail in Video)", callback_data="vid:cover_pick")],
+        [InlineKeyboardButton(text="Thumbnail (Extract Original Thumbnail)", callback_data="vid:thumb_orig")],
+        [InlineKeyboardButton(text="⬅️ Back", callback_data="vid:back_tools")],
+    ])
+
+
+def caption_editor_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Forward Tag Remover", callback_data="cap:fwd_remove")],
+        [InlineKeyboardButton(text="Add Caption", callback_data="cap:add"),
+         InlineKeyboardButton(text="Remove Caption", callback_data="cap:remove")],
+        [InlineKeyboardButton(text="Add New Caption (Replace)", callback_data="cap:replace")],
+        [InlineKeyboardButton(text="Remove Buttons", callback_data="cap:btn_remove"),
+         InlineKeyboardButton(text="Add Button", callback_data="cap:btn_add")],
+        [InlineKeyboardButton(text="⬅️ Back", callback_data="vid:back_tools")],
+    ])
 
 
 def format_menu(kind: str) -> InlineKeyboardMarkup:
@@ -53,17 +67,25 @@ def format_menu(kind: str) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text=f.upper(), callback_data=f"fmt:{kind}:{f}")
             for f in pair
         ])
-
     rows.append([InlineKeyboardButton(text="❌ Cancel", callback_data="cancel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def quality_menu() -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton(text="480p", callback_data="qual:480"),
-         InlineKeyboardButton(text="720p", callback_data="qual:720")],
-        [InlineKeyboardButton(text="1080p", callback_data="qual:1080"),
-         InlineKeyboardButton(text="Original", callback_data="qual:orig")],
-        [InlineKeyboardButton(text="❌ Cancel", callback_data="cancel")],
-    ]
+def stream_buttons(streams: list[dict], prefix: str) -> InlineKeyboardMarkup:
+    rows = []
+    for s in streams:
+        label = f"{s['index']} - {s['type']} - {s.get('lang', 'None')} - {s.get('codec', '')}"
+        rows.append([InlineKeyboardButton(text=label, callback_data=f"{prefix}:{s['index']}")])
+    rows.append([
+        InlineKeyboardButton(text="🎧 All Audio Tracks", callback_data=f"{prefix}:audio"),
+        InlineKeyboardButton(text="📝 All Subtitles", callback_data=f"{prefix}:subs"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="⚙️ Custom Streams", callback_data=f"{prefix}:custom"),
+        InlineKeyboardButton(text="🎬 All Streams", callback_data=f"{prefix}:all"),
+    ])
+    rows.append([
+        InlineKeyboardButton(text="❌ Cancel Process", callback_data="cancel"),
+        InlineKeyboardButton(text="📤 Upload Video", callback_data="vid:stream_upload"),
+    ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
